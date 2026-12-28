@@ -8,26 +8,13 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
 <body class="min-h-screen bg-slate-50 px-4 py-6 text-slate-900">
-  <div id="app" class="mx-auto max-w-md space-y-4"></div>
+  <div id="app" class="mx-auto max-w-md space-y-4">
+    <p class="text-sm text-slate-500">読み込み中...</p>
+  </div>
 
   <script>
-    // ★ Supabase ダッシュボードの Project URL / anon key に書き換える
-    const SUPABASE_URL = 'https://nmwptkclcscfeasysphw.supabase.co/rest/v1/';
-    const SUPABASE_ANON_KEY = 'sb_publishable_sy73u56g3ZWZiq_23SP8Eg_nJXh9uXu';
-
-    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-
-    const state = {
-      userId: null,
-      room: null,
-      participants: [],
-      logs: [],
-      myTask: null,
-      results: null,
-      notice: '',
-      error: '',
-      channel: null,
-    };
+    const SUPABASE_URL = 'https://YOUR-PROJECT-REF.supabase.co';
+    const SUPABASE_ANON_KEY = 'YOUR-SUPABASE-ANON-KEY';
 
     const esc = (s) =>
       String(s ?? '')
@@ -36,314 +23,359 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
 
-    async function ensureAnonAuth() {
-      const { data: sess } = await sb.auth.getSession();
-      if (sess.session?.user) {
-        state.userId = sess.session.user.id;
-        return;
-      }
-      const { data, error } = await sb.auth.signInAnonymously();
-      if (error) throw error;
-      state.userId = data.user.id;
-    }
-
-    function subscribeRoom(roomId) {
-      if (state.channel) sb.removeChannel(state.channel);
-      state.channel = sb
-        .channel(`room-${roomId}`)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, refreshRoom)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'participants', filter: `room_id=eq.${roomId}` }, refreshRoom)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'event_logs', filter: `room_id=eq.${roomId}` }, refreshRoom)
-        .subscribe();
-    }
-
-    async function refreshRoom() {
-      if (!state.room) return;
-      const code = state.room.code;
-      const { data: room } = await sb.from('rooms').select('*').eq('code', code).single();
-      if (!room) return;
-      state.room = room;
-
-      const { data: ps } = await sb
-        .from('participants')
-        .select('id,auth_user_id,name,lottery_number,lottery_submitted_at,location_submitted_at,share_location_consent,reveal_consent,created_at')
-        .eq('room_id', room.id)
-        .order('created_at', { ascending: true });
-      state.participants = ps ?? [];
-
-      const { data: logs } = await sb
-        .from('event_logs')
-        .select('message,created_at')
-        .eq('room_id', room.id)
-        .order('created_at', { ascending: false })
-        .limit(20);
-      state.logs = logs ?? [];
-
-      if (room.phase !== 'waiting') {
-        const { data: taskRows } = await sb.rpc('get_my_booking_task', { p_room_code: code });
-        state.myTask = taskRows?.[0] ?? null;
-      }
-      if (room.phase === 'revealed') {
-        const { data: resRows } = await sb.rpc('reveal_my_result', { p_room_code: code });
-        state.results = resRows ?? null;
-      }
-      render();
-    }
-
-    async function createOrJoinRoom(name, code, isCreate) {
-      state.error = '';
-      state.notice = '';
-      await ensureAnonAuth();
-
-      let room;
-      if (isCreate) {
-        const newCode = String(Math.floor(100000 + Math.random() * 900000));
-        const { data, error } = await sb.from('rooms').insert({ code: newCode }).select().single();
-        if (error) { state.error = error.message; return render(); }
-        room = data;
-        await sb.from('event_logs').insert({ room_id: room.id, message: `ルーム ${newCode} が作成されました` });
-      } else {
-        const { data, error } = await sb.from('rooms').select().eq('code', code).single();
-        if (error || !data) { state.error = 'ルームが見つかりません。'; return render(); }
-        room = data;
-      }
-
-      const { data: existing } = await sb
-        .from('participants')
-        .select('*')
-        .eq('room_id', room.id)
-        .eq('auth_user_id', state.userId)
-        .maybeSingle();
-
-      if (!existing) {
-        const count = (await sb.from('participants').select('id', { count: 'exact', head: true }).eq('room_id', room.id)).count ?? 0;
-        if (count >= 15) { state.error = '最大人数（15人）に達しています。'; return render(); }
-        const { error: pErr } = await sb.from('participants').insert({
-          room_id: room.id,
-          auth_user_id: state.userId,
-          name,
-        });
-        if (pErr) { state.error = pErr.message; return render(); }
-        await sb.from('event_logs').insert({ room_id: room.id, message: `${name} さんが参加しました` });
-      }
-
-      state.room = room;
-      history.replaceState(null, '', `?room=${room.code}`);
-      subscribeRoom(room.id);
-      await refreshRoom();
-    }
-
-    function render() {
-      const app = document.getElementById('app');
-      if (!state.room) {
-        const urlCode = new URLSearchParams(location.search).get('room') || '';
-        app.innerHTML = `
-          <header class="text-center space-y-1">
-            <h1 class="text-2xl font-bold">飲食店ガチャ</h1>
-            <p class="text-xs text-slate-600">Supabase ＋ GitHub Pages 連携版</p>
-          </header>
-          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-3">
-            <input id="nameIn" type="text" maxlength="20" placeholder="あなたの名前" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <button id="createBtn" class="w-full rounded-xl bg-amber-500 py-2.5 text-sm font-semibold text-white">新しくルーム作成</button>
-            <div class="border-t pt-3 space-y-2">
-              <input id="codeIn" type="text" inputmode="numeric" maxlength="6" value="${esc(urlCode)}" placeholder="6桁ルーム番号" class="w-full rounded-xl border px-3 py-2 text-center tracking-[0.25em]" />
-              <button id="joinBtn" class="w-full rounded-xl border border-slate-300 py-2.5 text-sm font-semibold">ルーム参加</button>
-            </div>
-            ${state.error ? `<p class="text-xs text-red-600">${esc(state.error)}</p>` : ''}
-          </section>
-        `;
-        document.getElementById('createBtn').onclick = () => {
-          const name = document.getElementById('nameIn').value.trim();
-          if (!name) { state.error = '名前を入力してください。'; return render(); }
-          createOrJoinRoom(name, '', true);
-        };
-        document.getElementById('joinBtn').onclick = () => {
-          const name = document.getElementById('nameIn').value.trim();
-          const code = document.getElementById('codeIn').value.trim();
-          if (!name || !/^\d{6}$/.test(code)) { state.error = '名前と6桁のルーム番号を入力してください。'; return render(); }
-          createOrJoinRoom(name, code, false);
-        };
-        return;
-      }
-
-      const me = state.participants.find((p) => p.auth_user_id === state.userId);
-      const n = state.participants.length;
-      const agreedCount = state.participants.filter((p) => p.reveal_consent).length;
-
-      app.innerHTML = `
-        <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 flex items-center justify-between">
-          <div>
-            <p class="text-xs text-slate-500">ルーム番号 / フェーズ</p>
-            <p class="text-xl font-bold tracking-[0.2em]">${esc(state.room.code)} <span class="text-xs font-normal text-amber-700">${esc(state.room.phase)}</span></p>
-          </div>
-          <button id="copyBtn" class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white">URLコピー</button>
+    function showFatalError(title, detail) {
+      document.getElementById('app').innerHTML = `
+        <section class="rounded-2xl bg-red-50 p-4 ring-1 ring-red-200 space-y-2">
+          <h1 class="text-base font-bold text-red-800">${esc(title)}</h1>
+          <pre class="whitespace-pre-wrap text-xs text-red-700">${esc(detail)}</pre>
         </section>
+      `;
+    }
 
-        <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
-          <h2 class="text-sm font-bold">参加者（${n}/15人）</h2>
-          ${state.participants.map((p) => `
-            <div class="flex justify-between text-xs rounded-lg bg-slate-50 px-3 py-2">
-              <span>${esc(p.name)}</span>
-              <span>くじ:${p.lottery_number ?? '-'} / 場所:${p.location_submitted_at ? '済' : '未'} / 同意:${p.reveal_consent ? '済' : '未'}</span>
-            </div>
-          `).join('')}
-        </section>
+    window.addEventListener('error', (e) => {
+      showFatalError('画面スクリプトエラー', e.message || String(e));
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      showFatalError('通信・認証エラー', e.reason?.message || String(e.reason));
+    });
 
-        ${state.room.phase === 'waiting' && me ? `
-          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
-            <h2 class="text-sm font-bold">希望店舗（重複不可）</h2>
-            <input id="p1" placeholder="第1希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <input id="p2" placeholder="第2希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <input id="p3" placeholder="第3希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <input id="pen" value="${esc(state.room.penalty_restaurant)}" placeholder="ハズレ店舗（別枠1店）" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <button id="savePrefBtn" class="w-full rounded-xl bg-amber-500 py-2 text-sm font-semibold text-white">希望を保存</button>
-            <button id="runLotteryBtn" class="w-full rounded-xl bg-slate-900 py-2 text-sm font-semibold text-white">抽選を確定する（再抽選不可）</button>
-          </section>
-        ` : ''}
+    if (!window.supabase) {
+      showFatalError('ライブラリ読み込み失敗', 'supabase-js の読み込みに失敗しました。通信環境を確認してください。');
+    } else if (SUPABASE_URL.includes('YOUR-PROJECT-REF') || SUPABASE_ANON_KEY.includes('YOUR-SUPABASE')) {
+      showFatalError('設定未完了', 'SUPABASE_URL と SUPABASE_ANON_KEY を書き換えてください。');
+    } else {
+      const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-        ${state.room.phase !== 'waiting' && me ? `
-          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-3">
-            <h2 class="text-sm font-bold">くじ番号 → 所在地入力（店舗連携）</h2>
-            <div class="flex gap-2">
-              <input id="lotIn" type="number" min="1" max="${n}" value="${esc(me.lottery_number ?? '')}" placeholder="1〜${n}" class="w-28 rounded-xl border px-3 py-2 text-sm" />
-              <button id="lotBtn" class="rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-white">くじ確定</button>
-            </div>
-            <input id="locIn" ${me.lottery_submitted_at ? '' : 'disabled'} placeholder="${me.lottery_submitted_at ? '所在地（例：上野駅中央口）' : '先にくじ番号を確定'}" class="w-full rounded-xl border px-3 py-2 text-sm disabled:bg-slate-100" />
-            <label class="flex items-center gap-2 text-xs">
-              <input id="locConsent" type="checkbox" ${me.lottery_submitted_at ? '' : 'disabled'} ${me.share_location_consent ? 'checked' : ''} />
-              予約担当者に所在地を共有することに同意する
-            </label>
-            <button id="locBtn" ${me.lottery_submitted_at ? '' : 'disabled'} class="w-full rounded-xl bg-slate-900 py-2 text-xs font-semibold text-white disabled:opacity-40">所在地を保存</button>
-          </section>
+      const state = {
+        userId: null,
+        room: null,
+        participants: [],
+        logs: [],
+        myTask: null,
+        results: null,
+        notice: '',
+        error: '',
+        channel: null,
+      };
 
-          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
-            <h2 class="text-sm font-bold">予約タスク（対象者名は非公開）</h2>
-            ${state.myTask ? `
-              <p class="text-sm">店舗：<strong>${esc(state.myTask.restaurant_name)}</strong></p>
-              <p class="text-xs text-slate-600">くじ枠：#${esc(state.myTask.target_lottery_number ?? '-')} / ステータス：${esc(state.myTask.booking_status)}</p>
-              <p class="text-xs">伝える所在地：${state.myTask.location_ready ? esc(state.myTask.target_location_for_store) : '未入力または同意なし'}</p>
-              <div class="flex gap-2 pt-1">
-                <button data-st="pending" class="stBtn rounded-lg border px-2 py-1 text-xs">未着手</button>
-                <button data-st="booked" class="stBtn rounded-lg border px-2 py-1 text-xs">予約済み</button>
-                <button data-st="confirmed" class="stBtn rounded-lg border px-2 py-1 text-xs">確認完了</button>
+      async function ensureAnonAuth() {
+        const { data: sess, error: sErr } = await sb.auth.getSession();
+        if (sErr) throw sErr;
+        if (sess.session?.user) {
+          state.userId = sess.session.user.id;
+          return;
+        }
+        const { data, error } = await sb.auth.signInAnonymously();
+        if (error) throw error;
+        state.userId = data.user.id;
+      }
+
+      function subscribeRoom(roomId) {
+        if (state.channel) sb.removeChannel(state.channel);
+        state.channel = sb
+          .channel(`room-${roomId}`)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, refreshRoom)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'participants', filter: `room_id=eq.${roomId}` }, refreshRoom)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'event_logs', filter: `room_id=eq.${roomId}` }, refreshRoom)
+          .subscribe();
+      }
+
+      async function refreshRoom() {
+        if (!state.room) return;
+        const code = state.room.code;
+        const { data: room } = await sb.from('rooms').select('*').eq('code', code).single();
+        if (!room) return;
+        state.room = room;
+
+        const { data: ps } = await sb
+          .from('participants')
+          .select('id,auth_user_id,name,lottery_number,lottery_submitted_at,location_submitted_at,share_location_consent,reveal_consent,created_at')
+          .eq('room_id', room.id)
+          .order('created_at', { ascending: true });
+        state.participants = ps ?? [];
+
+        const { data: logs } = await sb
+          .from('event_logs')
+          .select('message,created_at')
+          .eq('room_id', room.id)
+          .order('created_at', { ascending: false })
+          .limit(20);
+        state.logs = logs ?? [];
+
+        if (room.phase !== 'waiting') {
+          const { data: taskRows } = await sb.rpc('get_my_booking_task', { p_room_code: code });
+          state.myTask = taskRows?.[0] ?? null;
+        }
+        if (room.phase === 'revealed') {
+          const { data: resRows } = await sb.rpc('reveal_my_result', { p_room_code: code });
+          state.results = resRows ?? null;
+        }
+        render();
+      }
+
+      async function createOrJoinRoom(name, code, isCreate) {
+        state.error = '';
+        state.notice = '';
+        try {
+          await ensureAnonAuth();
+          let room;
+          if (isCreate) {
+            const newCode = String(Math.floor(100000 + Math.random() * 900000));
+            const { data, error } = await sb.from('rooms').insert({ code: newCode }).select().single();
+            if (error) { state.error = error.message; return render(); }
+            room = data;
+            await sb.from('event_logs').insert({ room_id: room.id, message: `ルーム ${newCode} が作成されました` });
+          } else {
+            const { data, error } = await sb.from('rooms').select().eq('code', code).single();
+            if (error || !data) { state.error = 'ルームが見つかりません。'; return render(); }
+            room = data;
+          }
+
+          const { data: existing } = await sb
+            .from('participants')
+            .select('*')
+            .eq('room_id', room.id)
+            .eq('auth_user_id', state.userId)
+            .maybeSingle();
+
+          if (!existing) {
+            const count = (await sb.from('participants').select('id', { count: 'exact', head: true }).eq('room_id', room.id)).count ?? 0;
+            if (count >= 15) { state.error = '最大人数（15人）に達しています。'; return render(); }
+            const { error: pErr } = await sb.from('participants').insert({
+              room_id: room.id,
+              auth_user_id: state.userId,
+              name,
+            });
+            if (pErr) { state.error = pErr.message; return render(); }
+            await sb.from('event_logs').insert({ room_id: room.id, message: `${name} さんが参加しました` });
+          }
+
+          state.room = room;
+          history.replaceState(null, '', `?room=${room.code}`);
+          subscribeRoom(room.id);
+          await refreshRoom();
+        } catch (err) {
+          state.error = err?.message || String(err);
+          render();
+        }
+      }
+
+      function render() {
+        const app = document.getElementById('app');
+        if (!state.room) {
+          const urlCode = new URLSearchParams(location.search).get('room') || '';
+          app.innerHTML = `
+            <header class="text-center space-y-1">
+              <h1 class="text-2xl font-bold">飲食店ガチャ</h1>
+              <p class="text-xs text-slate-600">Supabase ＋ GitHub Pages 連携版</p>
+            </header>
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-3">
+              <input id="nameIn" type="text" maxlength="20" placeholder="あなたの名前" class="w-full rounded-xl border px-3 py-2 text-sm" />
+              <button id="createBtn" class="w-full rounded-xl bg-amber-500 py-2.5 text-sm font-semibold text-white">新しくルーム作成</button>
+              <div class="border-t pt-3 space-y-2">
+                <input id="codeIn" type="text" inputmode="numeric" maxlength="6" value="${esc(urlCode)}" placeholder="6桁ルーム番号" class="w-full rounded-xl border px-3 py-2 text-center tracking-[0.25em]" />
+                <button id="joinBtn" class="w-full rounded-xl border border-slate-300 py-2.5 text-sm font-semibold">ルーム参加</button>
               </div>
-            ` : '<p class="text-xs text-slate-500">タスク待機中</p>'}
+              ${state.error ? `<p class="text-xs text-red-600">${esc(state.error)}</p>` : ''}
+            </section>
+          `;
+          document.getElementById('createBtn').onclick = () => {
+            const name = document.getElementById('nameIn').value.trim();
+            if (!name) { state.error = '名前を入力してください。'; return render(); }
+            createOrJoinRoom(name, '', true);
+          };
+          document.getElementById('joinBtn').onclick = () => {
+            const name = document.getElementById('nameIn').value.trim();
+            const code = document.getElementById('codeIn').value.trim();
+            if (!name || !/^\d{6}$/.test(code)) { state.error = '名前と6桁のルーム番号を入力してください。'; return render(); }
+            createOrJoinRoom(name, code, false);
+          };
+          return;
+        }
+
+        const me = state.participants.find((p) => p.auth_user_id === state.userId);
+        const n = state.participants.length;
+        const agreedCount = state.participants.filter((p) => p.reveal_consent).length;
+
+        app.innerHTML = `
+          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 flex items-center justify-between">
+            <div>
+              <p class="text-xs text-slate-500">ルーム番号 / フェーズ</p>
+              <p class="text-xl font-bold tracking-[0.2em]">${esc(state.room.code)} <span class="text-xs font-normal text-amber-700">${esc(state.room.phase)}</span></p>
+            </div>
+            <button id="copyBtn" class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white">URLコピー</button>
           </section>
 
           <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
-            <h2 class="text-sm font-bold">結果発表同意（${agreedCount}/${n}人）</h2>
-            <button id="consentBtn" class="w-full rounded-xl bg-emerald-600 py-2 text-sm font-semibold text-white">
-              ${me.reveal_consent ? '同意を取り消す' : '結果を見る（同意する）'}
-            </button>
-          </section>
-        ` : ''}
-
-        ${state.results ? `
-          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
-            <h2 class="text-sm font-bold">結果発表</h2>
-            ${state.results.map((r) => `
-              <div class="rounded-lg bg-amber-50 px-3 py-2 text-xs">
-                <strong>${esc(r.participant_name)}</strong>（#${esc(r.lottery_number ?? '-')}）→ <strong>${esc(r.restaurant_name)}</strong>
-                ${r.is_penalty ? '<span class="ml-1 rounded bg-red-100 px-1 text-red-700">ハズレ</span>' : ''}
-                <div class="text-slate-600">予約担当：${esc(r.booker_name ?? '-')}</div>
+            <h2 class="text-sm font-bold">参加者（${n}/15人）</h2>
+            ${state.participants.map((p) => `
+              <div class="flex justify-between text-xs rounded-lg bg-slate-50 px-3 py-2">
+                <span>${esc(p.name)}</span>
+                <span>くじ:${p.lottery_number ?? '-'} / 場所:${p.location_submitted_at ? '済' : '未'} / 同意:${p.reveal_consent ? '済' : '未'}</span>
               </div>
             `).join('')}
           </section>
-        ` : ''}
 
-        <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-1">
-          <h2 class="text-sm font-bold">イベント履歴</h2>
-          ${state.logs.map((l) => `<p class="text-xs text-slate-600">${esc(l.message)}</p>`).join('')}
-        </section>
+          ${state.room.phase === 'waiting' && me ? `
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
+              <h2 class="text-sm font-bold">希望店舗（重複不可）</h2>
+              <input id="p1" placeholder="第1希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
+              <input id="p2" placeholder="第2希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
+              <input id="p3" placeholder="第3希望" class="w-full rounded-xl border px-3 py-2 text-sm" />
+              <input id="pen" value="${esc(state.room.penalty_restaurant)}" placeholder="ハズレ店舗（別枠1店）" class="w-full rounded-xl border px-3 py-2 text-sm" />
+              <button id="savePrefBtn" class="w-full rounded-xl bg-amber-500 py-2 text-sm font-semibold text-white">希望を保存</button>
+              <button id="runLotteryBtn" class="w-full rounded-xl bg-slate-900 py-2 text-sm font-semibold text-white">抽選を確定する（再抽選不可）</button>
+            </section>
+          ` : ''}
 
-        ${state.notice ? `<p class="text-xs text-emerald-700">${esc(state.notice)}</p>` : ''}
-        ${state.error ? `<p class="text-xs text-red-600">${esc(state.error)}</p>` : ''}
-      `;
+          ${state.room.phase !== 'waiting' && me ? `
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-3">
+              <h2 class="text-sm font-bold">くじ番号 → 所在地入力（店舗連携）</h2>
+              <div class="flex gap-2">
+                <input id="lotIn" type="number" min="1" max="${n}" value="${esc(me.lottery_number ?? '')}" placeholder="1〜${n}" class="w-28 rounded-xl border px-3 py-2 text-sm" />
+                <button id="lotBtn" class="rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-white">くじ確定</button>
+              </div>
+              <input id="locIn" ${me.lottery_submitted_at ? '' : 'disabled'} placeholder="${me.lottery_submitted_at ? '所在地（例：上野駅中央口）' : '先にくじ番号を確定'}" class="w-full rounded-xl border px-3 py-2 text-sm disabled:bg-slate-100" />
+              <label class="flex items-center gap-2 text-xs">
+                <input id="locConsent" type="checkbox" ${me.lottery_submitted_at ? '' : 'disabled'} ${me.share_location_consent ? 'checked' : ''} />
+                予約担当者に所在地を共有することに同意する
+              </label>
+              <button id="locBtn" ${me.lottery_submitted_at ? '' : 'disabled'} class="w-full rounded-xl bg-slate-900 py-2 text-xs font-semibold text-white disabled:opacity-40">所在地を保存</button>
+            </section>
 
-      document.getElementById('copyBtn').onclick = () => navigator.clipboard.writeText(location.href);
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
+              <h2 class="text-sm font-bold">予約タスク（対象者名は非公開）</h2>
+              ${state.myTask ? `
+                <p class="text-sm">店舗：<strong>${esc(state.myTask.restaurant_name)}</strong></p>
+                <p class="text-xs text-slate-600">くじ枠：#${esc(state.myTask.target_lottery_number ?? '-')} / ステータス：${esc(state.myTask.booking_status)}</p>
+                <p class="text-xs">伝える所在地：${state.myTask.location_ready ? esc(state.myTask.target_location_for_store) : '未入力または同意なし'}</p>
+                <div class="flex gap-2 pt-1">
+                  <button data-st="pending" class="stBtn rounded-lg border px-2 py-1 text-xs">未着手</button>
+                  <button data-st="booked" class="stBtn rounded-lg border px-2 py-1 text-xs">予約済み</button>
+                  <button data-st="confirmed" class="stBtn rounded-lg border px-2 py-1 text-xs">確認完了</button>
+                </div>
+              ` : '<p class="text-xs text-slate-500">タスク待機中</p>'}
+            </section>
 
-      const savePrefBtn = document.getElementById('savePrefBtn');
-      if (savePrefBtn) savePrefBtn.onclick = async () => {
-        const vals = [p1.value.trim(), p2.value.trim(), p3.value.trim()];
-        if (vals.some((v) => !v) || new Set(vals.map((v) => v.toLowerCase())).size !== 3) {
-          state.error = '第1〜第3希望を重複なく入力してください。'; return render();
-        }
-        await sb.from('rooms').update({ penalty_restaurant: pen.value.trim() }).eq('id', state.room.id);
-        await sb.from('restaurant_preferences').upsert({
-          room_id: state.room.id,
-          participant_id: me.id,
-          first_choice: vals[0],
-          second_choice: vals[1],
-          third_choice: vals[2],
-        }, { onConflict: 'room_id,participant_id' });
-        await sb.from('event_logs').insert({ room_id: state.room.id, message: `${me.name} さんが希望を登録しました` });
-        state.notice = '希望を保存しました。';
-        refreshRoom();
-      };
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
+              <h2 class="text-sm font-bold">結果発表同意（${agreedCount}/${n}人）</h2>
+              <button id="consentBtn" class="w-full rounded-xl bg-emerald-600 py-2 text-sm font-semibold text-white">
+                ${me.reveal_consent ? '同意を取り消す' : '結果を見る（同意する）'}
+              </button>
+            </section>
+          ` : ''}
 
-      const runLotteryBtn = document.getElementById('runLotteryBtn');
-      if (runLotteryBtn) runLotteryBtn.onclick = async () => {
-        const res = await fetch(`${SUPABASE_URL}/functions/v1/run-lottery`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY },
-          body: JSON.stringify({ roomCode: state.room.code }),
-        });
-        if (!res.ok) { state.error = '抽選確定に失敗しました（Edge Functionを確認）。'; return render(); }
-        refreshRoom();
-      };
+          ${state.results ? `
+            <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-2">
+              <h2 class="text-sm font-bold">結果発表</h2>
+              ${state.results.map((r) => `
+                <div class="rounded-lg bg-amber-50 px-3 py-2 text-xs">
+                  <strong>${esc(r.participant_name)}</strong>（#${esc(r.lottery_number ?? '-')}）→ <strong>${esc(r.restaurant_name)}</strong>
+                  ${r.is_penalty ? '<span class="ml-1 rounded bg-red-100 px-1 text-red-700">ハズレ</span>' : ''}
+                  <div class="text-slate-600">予約担当：${esc(r.booker_name ?? '-')}</div>
+                </div>
+              `).join('')}
+            </section>
+          ` : ''}
 
-      const lotBtn = document.getElementById('lotBtn');
-      if (lotBtn) lotBtn.onclick = async () => {
-        const num = Number(lotIn.value);
-        if (!Number.isInteger(num) || num < 1 || num > n) { state.error = `1〜${n}を入力してください。`; return render(); }
-        const { error } = await sb.from('participants')
-          .update({ lottery_number: num, lottery_submitted_at: new Date().toISOString() })
-          .eq('id', me.id);
-        if (error) { state.error = '重複番号または登録エラーです。'; return render(); }
-        await sb.from('event_logs').insert({ room_id: state.room.id, message: `${me.name} さんがくじ番号を入力しました` });
-        refreshRoom();
-      };
+          <section class="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 space-y-1">
+            <h2 class="text-sm font-bold">イベント履歴</h2>
+            ${state.logs.map((l) => `<p class="text-xs text-slate-600">${esc(l.message)}</p>`).join('')}
+          </section>
 
-      const locBtn = document.getElementById('locBtn');
-      if (locBtn) locBtn.onclick = async () => {
-        if (!locIn.value.trim()) { state.error = '所在地を入力してください。'; return render(); }
-        await sb.from('participants').update({
-          location_text: locIn.value.trim(),
-          share_location_consent: locConsent.checked,
-          location_submitted_at: new Date().toISOString(),
-        }).eq('id', me.id);
-        state.notice = '所在地を保存しました。';
-        refreshRoom();
-      };
+          ${state.notice ? `<p class="text-xs text-emerald-700">${esc(state.notice)}</p>` : ''}
+          ${state.error ? `<p class="text-xs text-red-600">${esc(state.error)}</p>` : ''}
+        `;
 
-      document.querySelectorAll('.stBtn').forEach((btn) => {
-        btn.onclick = async () => {
-          await sb.rpc('update_my_booking_status', { p_room_code: state.room.code, p_status: btn.dataset.st });
+        document.getElementById('copyBtn').onclick = () => navigator.clipboard.writeText(location.href);
+
+        const savePrefBtn = document.getElementById('savePrefBtn');
+        if (savePrefBtn) savePrefBtn.onclick = async () => {
+          const vals = [p1.value.trim(), p2.value.trim(), p3.value.trim()];
+          if (vals.some((v) => !v) || new Set(vals.map((v) => v.toLowerCase())).size !== 3) {
+            state.error = '第1〜第3希望を重複なく入力してください。'; return render();
+          }
+          await sb.from('rooms').update({ penalty_restaurant: pen.value.trim() }).eq('id', state.room.id);
+          await sb.from('restaurant_preferences').upsert({
+            room_id: state.room.id,
+            participant_id: me.id,
+            first_choice: vals[0],
+            second_choice: vals[1],
+            third_choice: vals[2],
+          }, { onConflict: 'room_id,participant_id' });
+          await sb.from('event_logs').insert({ room_id: state.room.id, message: `${me.name} さんが希望を登録しました` });
+          state.notice = '希望を保存しました。';
           refreshRoom();
         };
-      });
 
-      const consentBtn = document.getElementById('consentBtn');
-      if (consentBtn) consentBtn.onclick = async () => {
-        await sb.rpc('set_reveal_consent', { p_room_code: state.room.code, p_consent: !me.reveal_consent });
-        refreshRoom();
-      };
-    }
+        const runLotteryBtn = document.getElementById('runLotteryBtn');
+        if (runLotteryBtn) runLotteryBtn.onclick = async () => {
+          const res = await fetch(`${SUPABASE_URL}/functions/v1/run-lottery`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY },
+            body: JSON.stringify({ roomCode: state.room.code }),
+          });
+          if (!res.ok) { state.error = '抽選確定に失敗しました（Edge Functionを確認）。'; return render(); }
+          refreshRoom();
+        };
 
-    (async () => {
-      await ensureAnonAuth();
-      const code = new URLSearchParams(location.search).get('room');
-      if (code && /^\d{6}$/.test(code)) {
-        const { data: room } = await sb.from('rooms').select().eq('code', code).maybeSingle();
-        if (room) {
-          state.room = room;
-          subscribeRoom(room.id);
-          await refreshRoom();
-          return;
-        }
+        const lotBtn = document.getElementById('lotBtn');
+        if (lotBtn) lotBtn.onclick = async () => {
+          const num = Number(lotIn.value);
+          if (!Number.isInteger(num) || num < 1 || num > n) { state.error = `1〜${n}を入力してください。`; return render(); }
+          const { error } = await sb.from('participants')
+            .update({ lottery_number: num, lottery_submitted_at: new Date().toISOString() })
+            .eq('id', me.id);
+          if (error) { state.error = '重複番号または登録エラーです。'; return render(); }
+          await sb.from('event_logs').insert({ room_id: state.room.id, message: `${me.name} さんがくじ番号を入力しました` });
+          refreshRoom();
+        };
+
+        const locBtn = document.getElementById('locBtn');
+        if (locBtn) locBtn.onclick = async () => {
+          if (!locIn.value.trim()) { state.error = '所在地を入力してください。'; return render(); }
+          await sb.from('participants').update({
+            location_text: locIn.value.trim(),
+            share_location_consent: locConsent.checked,
+            location_submitted_at: new Date().toISOString(),
+          }).eq('id', me.id);
+          state.notice = '所在地を保存しました。';
+          refreshRoom();
+        };
+
+        document.querySelectorAll('.stBtn').forEach((btn) => {
+          btn.onclick = async () => {
+            await sb.rpc('update_my_booking_status', { p_room_code: state.room.code, p_status: btn.dataset.st });
+            refreshRoom();
+          };
+        });
+
+        const consentBtn = document.getElementById('consentBtn');
+        if (consentBtn) consentBtn.onclick = async () => {
+          await sb.rpc('set_reveal_consent', { p_room_code: state.room.code, p_consent: !me.reveal_consent });
+          refreshRoom();
+        };
       }
-      render();
-    })();
+
+      (async () => {
+        try {
+          await ensureAnonAuth();
+          const code = new URLSearchParams(location.search).get('room');
+          if (code && /^\d{6}$/.test(code)) {
+            const { data: room } = await sb.from('rooms').select().eq('code', code).maybeSingle();
+            if (room) {
+              state.room = room;
+              subscribeRoom(room.id);
+              await refreshRoom();
+              return;
+            }
+          }
+          render();
+        } catch (err) {
+          showFatalError('初期化エラー', err?.message || String(err));
+        }
+      })();
+    }
   </script>
 </body>
 </html>
