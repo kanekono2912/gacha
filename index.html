@@ -36,7 +36,14 @@
       showFatalError('画面スクリプトエラー', e.message || String(e));
     });
     window.addEventListener('unhandledrejection', (e) => {
-      showFatalError('通信・認証エラー', e.reason?.message || String(e.reason));
+      const r = e.reason;
+      const detail = [
+        r?.message || String(r),
+        r?.stack ? r.stack.slice(0, 300) : '',
+        `URL=${SUPABASE_URL}`,
+        `KEY_PREFIX=${String(SUPABASE_ANON_KEY).slice(0, 12)}`
+      ].filter(Boolean).join('\n');
+      showFatalError('通信・認証エラー', detail);
     });
 
     if (!window.supabase) {
