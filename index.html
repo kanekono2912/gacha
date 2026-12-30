@@ -31,10 +31,7 @@
         </section>
       `;
     }
-
-    window.addEventListener('error', (e) => {
-      showFatalError('画面スクリプトエラー', e.message || String(e));
-    });
+    
     window.addEventListener('unhandledrejection', (e) => {
       const r = e.reason;
       const detail = [
